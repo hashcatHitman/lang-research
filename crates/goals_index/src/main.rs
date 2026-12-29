@@ -1,5 +1,6 @@
-//! `goals_index`: generate goal data and pages for the blog, and check that
-//! every post's `extra.goals` entries refer to real project goals.
+//! `goals_index`: generate goal data and pages for the blog, and validate each
+//! post's front matter (repo-specific keys, unknown `[extra]` keys, misplaced
+//! `tags`, and `extra.goals` references).
 //!
 //! Usage: `cargo run -p goals_index -- <path to rust-lang/goals checkout>`
 //!
@@ -16,6 +17,17 @@ use std::process::ExitCode;
 
 use goals_index::{read_goal_docs, Goal, GoalsIndex};
 use serde::Serialize;
+
+/// Custom front-matter keys defined by this repository under `[extra]`.
+///
+/// Keep in sync with the README, page/layout templates, and `goal_refs` below.
+const EXTRA_KEYS: &[&str] = &[
+    "audience_banner",
+    "cross_post",
+    "discussion",
+    "goals",
+    "superseded_by",
+];
 
 /// A goal as referenced from one post.
 #[derive(Serialize)]
@@ -52,6 +64,7 @@ fn run(goals_repo: &Path, site: &Path) -> Result<bool, Box<dyn std::error::Error
 
     // Check every post and collect the goals that have posts.
     let mut ok = true;
+    let taxonomy_keys = read_taxonomy_keys(site)?;
     let content = site.join("content");
     let mut used: BTreeMap<u64, (&Goal, Vec<String>)> = BTreeMap::new();
     // Post path (relative to content/, as Zola's `page.relative_path`) to the
@@ -59,7 +72,15 @@ fn run(goals_repo: &Path, site: &Path) -> Result<bool, Box<dyn std::error::Error
     let mut post_goals: BTreeMap<String, Vec<PostGoal>> = BTreeMap::new();
     for post in posts(&content)? {
         let rel = post.strip_prefix(&content)?.to_string_lossy().replace('\\', "/");
-        for reference in goal_refs(&post)? {
+        let display = post.strip_prefix(site).unwrap_or(&post);
+        let Some(front) = parse_front_matter(&post)? else {
+            continue;
+        };
+        for err in check_front_matter(&front, &taxonomy_keys) {
+            ok = false;
+            eprintln!("error: {}: {err}", display.display());
+        }
+        for reference in goal_refs(&front) {
             match index.resolve(&reference) {
                 Ok(goal) => {
                     let entry = used.entry(goal.issue).or_insert((goal, vec![]));
@@ -74,7 +95,7 @@ fn run(goals_repo: &Path, site: &Path) -> Result<bool, Box<dyn std::error::Error
                 }
                 Err(e) => {
                     ok = false;
-                    eprintln!("error: {}: {e}", post.strip_prefix(site).unwrap_or(&post).display());
+                    eprintln!("error: {}: {e}", display.display());
                 }
             }
         }
@@ -172,23 +193,75 @@ fn posts(content: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// The `extra.goals` list from a post's TOML front matter.
-fn goal_refs(post: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+/// Parse a post's TOML front matter, if present.
+fn parse_front_matter(post: &Path) -> Result<Option<toml::Table>, Box<dyn std::error::Error>> {
     let text = fs::read_to_string(post)?;
     let Some(rest) = text.strip_prefix("+++") else {
-        return Ok(vec![]);
+        return Ok(None);
     };
     let Some((front, _)) = rest.split_once("\n+++") else {
         return Err(format!("{}: unterminated front matter", post.display()).into());
     };
-    let value: toml::Table = toml::from_str(front)?;
-    let goals = value
+    Ok(Some(toml::from_str(front)?))
+}
+
+/// Read configured taxonomy names from `zola.toml`.
+fn read_taxonomy_keys(site: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let config: toml::Table = toml::from_str(&fs::read_to_string(site.join("zola.toml"))?)?;
+    Ok(config
+        .get("taxonomies")
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("name").and_then(|n| n.as_str()).map(String::from))
+        .collect())
+}
+
+/// Check repo-specific front-matter placement and reject unknown `[extra]` keys.
+fn check_front_matter(front: &toml::Table, taxonomy_keys: &[String]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for key in EXTRA_KEYS {
+        if front.contains_key(*key) {
+            errors.push(format!("`{key}` must be under `[extra]`, not at the top level"));
+        }
+    }
+    for key in taxonomy_keys {
+        if front.contains_key(key) {
+            errors.push(format!(
+                "`{key}` must be under `[taxonomies]`, not at the top level"
+            ));
+        }
+    }
+    let Some(extra) = front.get("extra") else {
+        return errors;
+    };
+    let Some(extra_table) = extra.as_table() else {
+        errors.push("`extra` must be a table".to_string());
+        return errors;
+    };
+    for key in extra_table.keys() {
+        if taxonomy_keys.iter().any(|t| t == key) {
+            errors.push(format!(
+                "`{key}` must be under `[taxonomies]`, not `[extra]`"
+            ));
+        } else if !EXTRA_KEYS.contains(&key.as_str()) {
+            errors.push(format!(
+                "unknown key `{key}` in `[extra]`; expected one of {}",
+                EXTRA_KEYS.join(", ")
+            ));
+        }
+    }
+    errors
+}
+
+/// The `extra.goals` list from parsed TOML front matter.
+fn goal_refs(front: &toml::Table) -> Vec<String> {
+    front
         .get("extra")
         .and_then(|e| e.get("goals"))
         .and_then(|g| g.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    Ok(goals)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -215,6 +288,11 @@ mod tests {
         fs::create_dir_all(goals.join("src/2025h2")).unwrap();
         fs::create_dir_all(goals.join("src/2026")).unwrap();
         fs::create_dir_all(site.join("content")).unwrap();
+        fs::write(
+            site.join("zola.toml"),
+            "taxonomies = [{ name = \"tags\", feed = true }]\n",
+        )
+        .unwrap();
         fs::write(
             goals.join("src/2025h2/old-slug.md"),
             "# Demo goal\n| Tracking issue | [rust-lang/goals#42] |\n",
@@ -252,5 +330,82 @@ goals = ["old-slug"]
         assert_eq!(parsed["generate_feeds"].as_bool(), Some(true));
         assert_eq!(parsed["aliases"][0].as_str(), Some("projects/old-slug/"));
         assert_eq!(parsed["extra"]["posts"][0].as_str(), Some("post.md"));
+    }
+
+    #[test]
+    fn validates_front_matter_keys() {
+        let taxonomy_keys = vec!["tags".to_string()];
+        let valid: toml::Table = toml::from_str(
+            r#"
+title = "Post"
+date = 2026-11-01
+some_zola_key = true
+[taxonomies]
+tags = ["traits"]
+[extra]
+audience_banner = false
+cross_post = "https://example.com"
+discussion = "https://rust-lang.zulipchat.com/"
+goals = ["move-trait"]
+superseded_by = "/newer/"
+"#,
+        )
+        .unwrap();
+        assert!(check_front_matter(&valid, &taxonomy_keys).is_empty());
+
+        let misplaced: toml::Table = toml::from_str(
+            r#"
+title = "Post"
+cross_post = "https://example.com"
+goals = ["move-trait"]
+tags = ["traits"]
+[extra]
+bogus = 1
+tags = ["oops"]
+"#,
+        )
+        .unwrap();
+        let errs = check_front_matter(&misplaced, &taxonomy_keys);
+        assert_eq!(
+            errs,
+            vec![
+                "`cross_post` must be under `[extra]`, not at the top level",
+                "`goals` must be under `[extra]`, not at the top level",
+                "`tags` must be under `[taxonomies]`, not at the top level",
+                "unknown key `bogus` in `[extra]`; expected one of audience_banner, cross_post, discussion, goals, superseded_by",
+                "`tags` must be under `[taxonomies]`, not `[extra]`",
+            ]
+        );
+
+        let non_table_extra: toml::Table = toml::from_str(r#"extra = "nope""#).unwrap();
+        assert_eq!(
+            check_front_matter(&non_table_extra, &taxonomy_keys),
+            vec!["`extra` must be a table"]
+        );
+    }
+
+    #[test]
+    fn run_fails_on_invalid_front_matter() {
+        let root = TempDir(std::env::temp_dir().join(format!(
+            "goals-index-test-{}-invalid-fm",
+            std::process::id()
+        )));
+        let _ = fs::remove_dir_all(&root.0);
+        let goals = root.0.join("goals");
+        let site = root.0.join("site");
+        fs::create_dir_all(goals.join("src/2026")).unwrap();
+        fs::create_dir_all(site.join("content")).unwrap();
+        fs::write(
+            site.join("zola.toml"),
+            "taxonomies = [{ name = \"tags\", feed = true }, { name = \"topics\" }]\n",
+        )
+        .unwrap();
+        fs::write(
+            site.join("content/bad.md"),
+            "+++\ntitle = \"Bad\"\ndate = 2026-11-01\ntopics = [\"a\"]\n+++\n",
+        )
+        .unwrap();
+
+        assert!(!run(&goals, &site).unwrap());
     }
 }
