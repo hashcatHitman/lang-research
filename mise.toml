@@ -1,9 +1,24 @@
-[tasks]
-zola = "zola"
-serve = "zola serve --fast --open"
-goals = """
+[tasks.zola]
+depends = ["goals"]
+run = "zola"
+
+[tasks.serve]
+depends = ["goals"]
+run = "zola serve --fast --open"
+
+[tasks.goals]
+run = """
 [ -d .goals-checkout ] || git clone --depth 1 https://github.com/rust-lang/goals .goals-checkout
-git -C .goals-checkout pull --ff-only
+cargo run -p goals_index -- .goals-checkout
+"""
+
+[tasks.goals-update]
+run = """
+if [ -d .goals-checkout ]; then
+  git -C .goals-checkout pull --ff-only
+else
+  git clone --depth 1 https://github.com/rust-lang/goals .goals-checkout
+fi
 cargo run -p goals_index -- .goals-checkout
 """
 

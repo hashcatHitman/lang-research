@@ -14,14 +14,28 @@ see [UPSTREAM.md](UPSTREAM.md).
 zola serve --open
 ```
 
-If you use [mise](https://mise.jdx.dev), `mise run serve` uses the pinned Zola version.
+If you use [mise](https://mise.jdx.dev), `mise run serve` (and `mise run zola`)
+use the pinned Zola version and generate project goal data automatically.
 
 The site builds without project goal data, but goal links and goal pages only
 appear after you generate it:
 
 ```sh
-mise run goals   # or: git clone https://github.com/rust-lang/goals .goals-checkout
-                 #     cargo run -p goals_index -- .goals-checkout
+mise run goals
+
+# run periodically to pull the latest goals and regenerate
+mise run goals-update
+```
+
+Or you can run it manually:
+
+```sh
+git clone --depth 1 https://github.com/rust-lang/goals .goals-checkout
+cargo run -p goals_index -- .goals-checkout
+
+# run periodically to pull the latest goals and regenerate
+git -C .goals-checkout pull
+cargo run -p goals_index -- .goals-checkout
 ```
 
 ## Writing a post
